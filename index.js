@@ -2,173 +2,183 @@ require('dotenv').config();
 const {
   Client,
   GatewayIntentBits,
-  REST,
-  Routes,
-  SlashCommandBuilder,
+  Partials,
   EmbedBuilder,
-  PermissionFlagsBits
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  PermissionsBitField,
+  ChannelType,
 } = require('discord.js');
+const Tesseract = require('tesseract.js');
 
-const config = require('./config');
-const { partnerCommands, handlePartnerInteractions, handlePartnerMessage } = require('./partnerships');
-const { ticketCommands, handleTicketInteractions } = require('./tickets');
-const {
-  communityCommands,
-  cacheGuildInvites,
-  handleMemberJoinInvites,
-  handleMemberLeaveInvites,
-  handleBoosterUpdate,
-  handleCustomMessageCommand,
-  handleCommunityInteractions
-} = require('./community');
+// Your partnership configuration
+const CONFIG = {
+  staffRoleId: process.env.STAFF_ROLE_ID || '',
+  partnerManagerRoleId: process.env.PARTNER_MANAGER_ROLE_ID || '',
+  ourAdText: 'Join Our Server! https://discord.gg/yourinvite',
+  ourAdKeyword: 'yourinvite',
+  requiredPing: '@everyone',
+  weWillPing: 'No ping',
+};
 
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
-    GatewayIntentBits.GuildMembers,
-    GatewayIntentBits.GuildInvites
-  ]
+  ],
+  partials: [Partials.Channel, Partials.Message],
 });
 
-const modCommands = [
-  new SlashCommandBuilder()
-    .setName('ban')
-    .setDescription('Ban a member from the server (Staff/Managers only)')
-    .addUserOption(opt => opt.setName('target').setDescription('Member to ban').setRequired(true))
-    .addStringOption(opt => opt.setName('reason').setDescription('Reason for ban')),
-  new SlashCommandBuilder()
-    .setName('kick')
-    .setDescription('Kick a member from the server (Staff/Managers only)')
-    .addUserOption(opt => opt.setName('target').setDescription('Member to kick').setRequired(true))
-    .addStringOption(opt => opt.setName('reason').setDescription('Reason for kick')),
-  new SlashCommandBuilder()
-    .setName('timeout')
-    .setDescription('Timeout a member (Staff/Managers only)')
-    .addUserOption(opt => opt.setName('target').setDescription('Member to timeout').setRequired(true))
-    .addIntegerOption(opt => opt.setName('duration').setDescription('Duration in minutes').setMinValue(1).setRequired(true))
-    .addStringOption(opt => opt.setName('reason').setDescription('Reason for timeout'))
-];
+// state: 'WAITING_FOR_AD' | 'WAITING_FOR_PROOF' | 'PENDING_REVIEW' | 'DECIDED'
+const ticketStates = new Map();
 
-const allCommands = [
-  ...modCommands,
-  ...partnerCommands,
-  ...ticketCommands,
-  ...communityCommands
-].map(cmd => cmd.toJSON());
-
-function canModerate(member) {
-  if (!member) return false;
-  return (
-    member.permissions.has(PermissionFlagsBits.Administrator) ||
-    (config.MANAGER_ROLE_ID && member.roles.cache.has(config.MANAGER_ROLE_ID)) ||
-    (config.STAFF_ROLE_ID && member.roles.cache.has(config.STAFF_ROLE_ID))
+function buildCloseTicketRow(disabled = false) {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('close_ticket_btn')
+      .setLabel('Close Ticket')
+      .setEmoji('❌')
+      .setStyle(ButtonStyle.Danger)
+      .setDisabled(disabled)
   );
 }
 
-client.once('ready', async () => {
-  console.log(`Creator Base online as ${client.user.tag}`);
+function buildReviewRow() {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('approve_partner_btn')
+      .setLabel('Approve')
+      .setStyle(ButtonStyle.Success),
+    new ButtonBuilder()
+      .setCustomId('deny_partner_btn')
+      .setLabel('Deny')
+      .setStyle(ButtonStyle.Danger)
+  );
+}
 
-  for (const [, guild] of client.guilds.cache) {
-    await cacheGuildInvites(guild);
+function buildCloseConfirmRow(requesterId) {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`confirm_close_${requesterId}`)
+      .setLabel('Confirm Close')
+      .setStyle(ButtonStyle.Danger),
+    new ButtonBuilder()
+      .setCustomId('cancel_close_btn')
+      .setLabel('Keep Open')
+      .setStyle(ButtonStyle.Secondary)
+  );
+}
+
+// New partnership ticket channel created
+client.on('channelCreate', async (channel) => {
+  if (channel.type !== ChannelType.GuildText) return;
+  if (!channel.name.startsWith('partnership-')) return;
+
+  ticketStates.set(channel.id, {
+    stage: 'WAITING_FOR_AD',
+    partnerAd: null,
+    proofUrl: null,
+    ocrText: '',
+    pingFound: false,
+    adFound: false,
+  });
+
+  const welcomeEmbed = new EmbedBuilder()
+    .setColor('#F5A623')
+    .setTitle('🎟️ Partnership Ticket')
+    .setDescription(
+      'Welcome! Please **send your server advertisement** in this channel to begin.\n\n' +
+      'Once you send your ad, I will send **our ad**, **what we will ping**, **what you should ping**, and ask for **proof**.'
+    )
+    .setTimestamp();
+
+  await channel.send({
+    embeds: [welcomeEmbed],
+    components: [buildCloseTicketRow(true)],
+  });
+});
+
+// Messages inside partnership ticket channels
+client.on('messageCreate', async (message) => {
+  if (message.author.bot) return;
+  if (!message.channel.name || !message.channel.name.startsWith('partnership-')) return;
+
+  let state = ticketStates.get(message.channel.id);
+  if (!state) {
+    state = { stage: 'WAITING_FOR_AD' };
+    ticketStates.set(message.channel.id, state);
   }
 
-  const rest = new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN);
-  try {
-    await rest.put(Routes.applicationCommands(client.user.id), { body: allCommands });
-    console.log('Registered all Creator Base slash commands.');
-  } catch (err) {
-    console.error('Failed to register commands:', err);
-  }
-});
+  // Step 1: Partner sends their ad
+  if (state.stage === 'WAITING_FOR_AD' && message.content.trim().length > 0) {
+    state.partnerAd = message.content.trim();
+    state.stage = 'WAITING_FOR_PROOF';
 
-client.on('guildCreate', async guild => {
-  await cacheGuildInvites(guild);
-});
+    const ourAdEmbed = new EmbedBuilder()
+      .setColor('#2B6CB0')
+      .setTitle('📢 Our Advertisement & Ping Rules')
+      .addFields(
+        { name: '📝 Our Ad', value: CONFIG.ourAdText },
+        { name: '📣 We Will Ping', value: CONFIG.weWillPing },
+        { name: '📌 You Should Ping', value: CONFIG.requiredPing }
+      );
 
-client.on('guildMemberAdd', async member => {
-  await handleMemberJoinInvites(member);
-});
+    const proofEmbed = new EmbedBuilder()
+      .setColor('#F5A623')
+      .setTitle('📸 Send Proof Screenshot')
+      .setDescription(
+        `Please post **our ad** in your partner channel using **${CONFIG.requiredPing}**, ` +
+        'then **upload a full screenshot here** as proof.\n\n' +
+        '🔍 **Verification:** I will scan your screenshot for the required ping and our advertisement before sending it to staff.'
+      );
 
-client.on('guildMemberRemove', async member => {
-  await handleMemberLeaveInvites(member);
-});
-
-client.on('guildMemberUpdate', async (oldMember, newMember) => {
-  await handleBoosterUpdate(oldMember, newMember);
-});
-
-client.on('messageCreate', async message => {
-  await handlePartnerMessage(message, client);
-  await handleCustomMessageCommand(message);
-});
-
-client.on('interactionCreate', async interaction => {
-  if (interaction.isChatInputCommand()) {
-    const { commandName } = interaction;
-
-    if (commandName === 'ban' || commandName === 'kick' || commandName === 'timeout') {
-      if (!canModerate(interaction.member)) {
-        return interaction.reply({ content: 'You do not have permission to use moderation commands.', ephemeral: true });
-      }
-
-      const targetUser = interaction.options.getUser('target');
-      const reason = interaction.options.getString('reason') || 'No reason provided';
-      const targetMember = await interaction.guild.members.fetch(targetUser.id).catch(() => null);
-
-      if (!targetMember) {
-        return interaction.reply({ content: 'User is not in this server.', ephemeral: true });
-      }
-
-      if (commandName === 'ban') {
-        if (!targetMember.bannable) return interaction.reply({ content: 'I cannot ban this user.', ephemeral: true });
-        await targetMember.ban({ reason });
-        const embed = new EmbedBuilder()
-          .setTitle('Member Banned')
-          .setColor(0xED4245)
-          .addFields(
-            { name: 'User', value: `${targetUser.tag}`, inline: true },
-            { name: 'Moderator', value: `${interaction.user}`, inline: true },
-            { name: 'Reason', value: reason }
-          );
-        return interaction.reply({ embeds: [embed] });
-      }
-
-      if (commandName === 'kick') {
-        if (!targetMember.kickable) return interaction.reply({ content: 'I cannot kick this user.', ephemeral: true });
-        await targetMember.kick(reason);
-        const embed = new EmbedBuilder()
-          .setTitle('Member Kicked')
-          .setColor(0xFEE75C)
-          .addFields(
-            { name: 'User', value: `${targetUser.tag}`, inline: true },
-            { name: 'Moderator', value: `${interaction.user}`, inline: true },
-            { name: 'Reason', value: reason }
-          );
-        return interaction.reply({ embeds: [embed] });
-      }
-
-      if (commandName === 'timeout') {
-        const duration = interaction.options.getInteger('duration');
-        if (!targetMember.moderatable) return interaction.reply({ content: 'I cannot timeout this user.', ephemeral: true });
-        await targetMember.timeout(duration * 60 * 1000, reason);
-        const embed = new EmbedBuilder()
-          .setTitle('Member Timed Out')
-          .setColor(0xF1C40F)
-          .addFields(
-            { name: 'User', value: `${targetUser.tag}`, inline: true },
-            { name: 'Duration', value: `${duration} minute(s)`, inline: true },
-            { name: 'Reason', value: reason }
-          );
-        return interaction.reply({ embeds: [embed] });
-      }
-    }
+    await message.channel.send({ embeds: [ourAdEmbed, proofEmbed] });
+    return;
   }
 
-  await handlePartnerInteractions(interaction, client);
-  await handleTicketInteractions(interaction);
-  await handleCommunityInteractions(interaction);
-});
+  // Step 2: Partner uploads proof screenshot
+  if (state.stage === 'WAITING_FOR_PROOF' && message.attachments.size > 0) {
+    const attachment = message.attachments.find((att) =>
+      att.contentType && att.contentType.startsWith('image/')
+    );
+    if (!attachment) return;
 
-client.login(process.env.DISCORD_TOKEN);
+    const scanningMsg = await message.channel.send('🔍 Scanning screenshot proof...');
+
+    try {
+      const { data } = await Tesseract.recognize(attachment.url, 'eng');
+      const rawText = data.text || '';
+      const normalized = rawText.toLowerCase();
+
+      const requiredPing = CONFIG.requiredPing.toLowerCase();
+      const pingFound =
+        normalized.includes(requiredPing) ||
+        normalized.includes(requiredPing.replace('@', ''));
+
+      const adKeyword = CONFIG.ourAdKeyword.toLowerCase();
+      const adFound = adKeyword ? normalized.includes(adKeyword) : true;
+
+      state.proofUrl = attachment.url;
+      state.ocrText = rawText.trim().slice(0, 800);
+      state.pingFound = pingFound;
+      state.adFound = adFound;
+      state.stage = 'PENDING_REVIEW';
+
+      await scanningMsg.delete().catch(() => {});
+
+      const staffPing = CONFIG.staffRoleId ? `<@&${CONFIG.staffRoleId}>` : '@here';
+      const reviewEmbed = new EmbedBuilder()
+        .setColor(pingFound && adFound ? '#2ECC71' : '#E67E22')
+        .setTitle('🛡️ Partnership Proof Scan & Staff Review')
+        .addFields(
+          { name: '👤 Player', value: `<@${message.author.id}>`, inline: true },
+          {
+            name: '📌 Required Ping Detected',
+            value: pingFound ? `✅ Yes (${CONFIG.requiredPing})` : `❌ No (Expected ${CONFIG.requiredPing})`,
+            inline: true,
+          },
+          {
+            name: '📝 Ad Match Detected',
+            value: adFound ? '✅ Yes' : '
