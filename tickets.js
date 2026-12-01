@@ -47,7 +47,7 @@ const ticketCommands = [
     .setDescription('Claim the current ticket (Staff only)'),
   new SlashCommandBuilder()
     .setName('close')
-    .setDescription('Close the current ticket and save a transcript')
+    .setDescription('Request to close the current ticket and save a transcript')
 ];
 
 function isStaff(member) {
@@ -55,6 +55,19 @@ function isStaff(member) {
   return (
     member.permissions.has(PermissionFlagsBits.Administrator) ||
     (config.STAFF_ROLE_ID && member.roles.cache.has(config.STAFF_ROLE_ID))
+  );
+}
+
+function buildTicketCloseConfirmRow() {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('ticket_confirm_close_btn')
+      .setLabel('Confirm Close')
+      .setStyle(ButtonStyle.Danger),
+    new ButtonBuilder()
+      .setCustomId('ticket_cancel_close_btn')
+      .setLabel('Keep Open')
+      .setStyle(ButtonStyle.Secondary)
   );
 }
 
@@ -165,8 +178,21 @@ async function handleTicketInteractions(interaction) {
       if (!ticketData) {
         return interaction.reply({ content: 'This channel is not an active ticket.', ephemeral: true });
       }
-      await interaction.reply('Saving transcript and closing ticket in 5 seconds...');
-      await closeAndTranscript(interaction.channel, interaction.user, interaction.guild);
+
+      const memberMention = ticketData.userId ? `<@${ticketData.userId}>` : '';
+      return interaction.reply({
+        content: memberMention || undefined,
+        embeds: [
+          new EmbedBuilder()
+            .setTitle('🔒 Close Ticket Request')
+            .setColor(0xFEE75C)
+            .setDescription(
+              `${interaction.user} requested to close this ticket.\n` +
+              (ticketData.userId ? `Please confirm below, <@${ticketData.userId}>.` : 'Confirm below to close.')
+            )
+        ],
+        components: [buildTicketCloseConfirmRow()]
+      });
     }
   }
 
@@ -271,8 +297,42 @@ async function handleTicketInteractions(interaction) {
       if (!ticketData) {
         return interaction.reply({ content: 'Ticket data not found.', ephemeral: true });
       }
+
+      return interaction.reply({
+        content: ticketData.userId ? `<@${ticketData.userId}>` : undefined,
+        embeds: [
+          new EmbedBuilder()
+            .setTitle('🔒 Close Ticket Request')
+            .setColor(0xFEE75C)
+            .setDescription(
+              `${interaction.user} requested to close this ticket.\n` +
+              (ticketData.userId ? `Please confirm below, <@${ticketData.userId}>.` : 'Confirm below to close.')
+            )
+        ],
+        components: [buildTicketCloseConfirmRow()]
+      });
+    }
+
+    if (interaction.customId === 'ticket_confirm_close_btn') {
+      const ticketData = db.get('tickets', interaction.channel.id);
+      if (ticketData && interaction.user.id !== ticketData.userId && !isStaff(interaction.member)) {
+        return interaction.reply({
+          content: 'Only the ticket creator or staff can confirm closing this ticket.',
+          ephemeral: true
+        });
+      }
+
       await interaction.reply('Saving transcript and closing ticket in 5 seconds...');
       await closeAndTranscript(interaction.channel, interaction.user, interaction.guild);
+      return;
+    }
+
+    if (interaction.customId === 'ticket_cancel_close_btn') {
+      await interaction.update({
+        content: '✅ Ticket closure cancelled. Ticket remains open.',
+        embeds: [],
+        components: []
+      });
     }
   }
 }
