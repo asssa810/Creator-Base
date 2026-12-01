@@ -1,13 +1,14 @@
 {
   "name": "creator-base",
   "version": "1.0.0",
-  "description": "Creator Base full server management Discord bot",
+  "description": "Creator Base Discord bot with ticket management and partnership OCR verification",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
   },
   "dependencies": {
-    "discord.js": "^14.16.3",
-    "dotenv": "^16.4.5"
+    "discord.js": "^14.15.3",
+    "dotenv": "^16.4.5",
+    "tesseract.js": "^7.0.0"
   }
 }
