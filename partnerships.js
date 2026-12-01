@@ -7,8 +7,18 @@ const {
   ChannelType,
   PermissionFlagsBits
 } = require('discord.js');
+const Tesseract = require('tesseract.js');
 const db = require('./database');
 const config = require('./config');
+
+// Partnership ad & ping settings
+const PARTNER_SETTINGS = {
+  targetChannelId: '1572210624811761785',
+  ourAdText: 'Join Our Server! https://discord.gg/yourinvite',
+  ourAdKeyword: 'yourinvite',
+  requiredPing: '@everyone',
+  weWillPing: 'No ping'
+};
 
 const partnerCommands = [
   new SlashCommandBuilder()
@@ -40,6 +50,68 @@ function isStaff(member) {
     member.permissions.has(PermissionFlagsBits.Administrator) ||
     (config.STAFF_ROLE_ID && member.roles.cache.has(config.STAFF_ROLE_ID))
   );
+}
+
+function buildReviewButtons() {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('partner_approve')
+      .setLabel('Approve')
+      .setStyle(ButtonStyle.Success),
+    new ButtonBuilder()
+      .setCustomId('partner_reject')
+      .setLabel('Deny')
+      .setStyle(ButtonStyle.Danger)
+  );
+}
+
+function buildCloseTicketButton(disabled = false) {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('partner_close_request')
+      .setLabel('Close Ticket')
+      .setEmoji('❌')
+      .setStyle(ButtonStyle.Danger)
+      .setDisabled(disabled)
+  );
+}
+
+function buildMemberCloseConfirmButtons() {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('partner_member_confirm_close')
+      .setLabel('Confirm Close')
+      .setStyle(ButtonStyle.Danger),
+    new ButtonBuilder()
+      .setCustomId('partner_member_keep_open')
+      .setLabel('Keep Open')
+      .setStyle(ButtonStyle.Secondary)
+  );
+}
+
+function buildOurAdAndProofEmbeds(user, guildName, memberCount, inviteCode, adText) {
+  const ourAdEmbed = new EmbedBuilder()
+    .setTitle('📢 Our Advertisement & Ping Rules')
+    .setColor(0x5865F2)
+    .addFields(
+      { name: '📝 Our Ad', value: PARTNER_SETTINGS.ourAdText },
+      { name: '📣 We Will Ping', value: PARTNER_SETTINGS.weWillPing, inline: true },
+      { name: '📌 You Should Ping', value: PARTNER_SETTINGS.requiredPing, inline: true }
+    );
+
+  const proofEmbed = new EmbedBuilder()
+    .setTitle('📸 Send Proof Screenshot')
+    .setColor(0xFEE75C)
+    .setDescription(
+      `Hey ${user}, please post **our ad** in your partner channel using **${PARTNER_SETTINGS.requiredPing}**, then upload a full screenshot here as proof.\n\n` +
+      `**Server:** ${guildName || 'Partner Server'}\n` +
+      `**Members:** ${memberCount || 'N/A'}\n` +
+      (inviteCode ? `**Invite:** discord.gg/${inviteCode}\n` : '') +
+      `**Your Ad Preview:**\n${adText}\n\n` +
+      `🔍 **Verification:** The bot will scan your screenshot for **${PARTNER_SETTINGS.requiredPing}** and our ad before notifying staff.`
+    );
+
+  return [ourAdEmbed, proofEmbed];
 }
 
 async function createPartnershipTicket(guild, user, rawInvite, adText, client) {
@@ -124,60 +196,153 @@ async function createPartnershipTicket(guild, user, rawInvite, adText, client) {
     memberCount,
     inviteCode: inviteData.code,
     adText,
+    stage: 'WAITING_FOR_PROOF',
     proofUploaded: false,
     createdAt: Date.now()
   });
 
-  const row = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId('partner_approve')
-      .setLabel('Approve')
-      .setStyle(ButtonStyle.Success),
-    new ButtonBuilder()
-      .setCustomId('partner_reject')
-      .setLabel('Reject')
-      .setStyle(ButtonStyle.Danger)
-  );
-
-  const proofEmbed = new EmbedBuilder()
-    .setTitle('SEND PROOF')
-    .setColor(0xFEE75C)
-    .setDescription(
-      `Hey ${user}, please upload proof (such as a screenshot) showing our server advertisement posted in **${inviteData.guild.name}**.\n\n` +
-      `**Server:** ${inviteData.guild.name}\n` +
-      `**Members:** ${memberCount}\n` +
-      `**Invite:** discord.gg/${inviteData.code}\n` +
-      `**Ad Preview:**\n${adText}`
-    );
-
-  const staffPing =
-    config.STAFF_ROLE_ID && config.STAFF_ROLE_ID !== 'YOUR_STAFF_ROLE_ID'
-      ? `<@&${config.STAFF_ROLE_ID}>`
-      : '';
+  const ticketHeader = new EmbedBuilder()
+    .setTitle('🎟️ Partnership Ticket')
+    .setColor(0xF5A623)
+    .addFields(
+      { name: '🏷️ Ticket', value: ticketChannel.name, inline: true },
+      { name: '👤 Creator', value: `${user}`, inline: true }
+    )
+    .setTimestamp();
 
   await ticketChannel.send({
-    content: `${user} ${staffPing} **SEND PROOF**`.trim(),
-    embeds: [proofEmbed],
-    components: [row]
+    embeds: [ticketHeader],
+    components: [buildCloseTicketButton(true)]
+  });
+
+  const embeds = buildOurAdAndProofEmbeds(
+    user,
+    inviteData.guild.name,
+    memberCount,
+    inviteData.code,
+    adText
+  );
+
+  await ticketChannel.send({
+    content: `${user}`,
+    embeds
   });
 
   return {
     ok: true,
-    message: `Submission received! Go to ${ticketChannel} and **SEND PROOF**.`
+    message: `Submission received! Go to ${ticketChannel} to see our ad and **SEND PROOF**.`
   };
 }
 
 async function handlePartnerMessage(message) {
   if (!message.guild || message.author.bot) return;
 
-  // Track if user uploaded proof inside an active partnership ticket
+  // Handle messages inside a partnership- ticket channel
   if (message.channel.name && message.channel.name.startsWith('partnership-')) {
-    const pending = db.get('pending_partners', message.channel.id);
+    let pending = db.get('pending_partners', message.channel.id);
+
+    // If a ticket was opened manually without /partner, capture their first text message as their ad
+    if (!pending && message.content.trim().length > 0 && !isStaff(message.member)) {
+      const inviteMatch = message.content.match(/discord(?:\.gg|app\.com\/invite)\/([a-zA-Z0-9-]+)/i);
+      const inviteCode = inviteMatch ? inviteMatch[1] : `manual-${Date.now()}`;
+
+      pending = {
+        userId: message.author.id,
+        username: message.author.tag,
+        guildName: message.author.username,
+        memberCount: 0,
+        inviteCode,
+        adText: message.content.trim(),
+        stage: 'WAITING_FOR_PROOF',
+        proofUploaded: false,
+        createdAt: Date.now()
+      };
+      db.set('pending_partners', message.channel.id, pending);
+
+      const embeds = buildOurAdAndProofEmbeds(
+        message.author,
+        pending.guildName,
+        pending.memberCount,
+        inviteMatch ? inviteMatch[1] : null,
+        pending.adText
+      );
+      await message.channel.send({ embeds });
+      return;
+    }
+
+    // Scan screenshot proof uploaded by the partner
     if (pending && message.author.id === pending.userId && message.attachments.size > 0) {
+      const imageAttachment = message.attachments.find(att =>
+        att.contentType && att.contentType.startsWith('image/')
+      );
+      if (!imageAttachment) return;
+
+      const scanningMsg = await message.channel.send('🔍 Scanning proof screenshot for required ping and our ad...');
+
+      let rawText = '';
+      let pingFound = false;
+      let adFound = false;
+
+      try {
+        const { data } = await Tesseract.recognize(imageAttachment.url, 'eng');
+        rawText = (data.text || '').trim();
+        const normalized = rawText.toLowerCase();
+
+        const reqPing = PARTNER_SETTINGS.requiredPing.toLowerCase();
+        pingFound =
+          normalized.includes(reqPing) ||
+          normalized.includes(reqPing.replace('@', ''));
+
+        const keyword = PARTNER_SETTINGS.ourAdKeyword.toLowerCase();
+        adFound = keyword ? normalized.includes(keyword) : true;
+      } catch (err) {
+        console.error('OCR scan error:', err);
+      }
+
       pending.proofUploaded = true;
       pending.proofUrls = message.attachments.map(att => att.url);
+      pending.pingFound = pingFound;
+      pending.adFound = adFound;
+      pending.stage = 'PENDING_REVIEW';
       db.set('pending_partners', message.channel.id, pending);
-      await message.reply('Proof received! Staff will review it shortly.');
+
+      await scanningMsg.delete().catch(() => {});
+
+      const staffPing =
+        config.STAFF_ROLE_ID && config.STAFF_ROLE_ID !== 'YOUR_STAFF_ROLE_ID'
+          ? `<@&${config.STAFF_ROLE_ID}>`
+          : '@here';
+
+      const reviewEmbed = new EmbedBuilder()
+        .setTitle('🛡️ Proof Scanned — Staff Review')
+        .setColor(pingFound && adFound ? 0x57F287 : 0xFEE75C)
+        .addFields(
+          { name: '👤 Player', value: `<@${pending.userId}>`, inline: true },
+          {
+            name: '📌 Required Ping Check',
+            value: pingFound
+              ? `✅ Detected (${PARTNER_SETTINGS.requiredPing})`
+              : `❌ Not detected (Expected ${PARTNER_SETTINGS.requiredPing})`,
+            inline: true
+          },
+          {
+            name: '📝 Our Ad Check',
+            value: adFound ? '✅ Detected' : '⚠️ Verify manually',
+            inline: true
+          },
+          {
+            name: '🔎 Scanned Text',
+            value: rawText ? `\`\`\`${rawText.slice(0, 700)}\`\`\`` : '*No readable text detected*'
+          }
+        )
+        .setImage(imageAttachment.url)
+        .setTimestamp();
+
+      await message.channel.send({
+        content: `${staffPing} <@${pending.userId}> Proof scanned! Staff, please **Approve** or **Deny**:`,
+        embeds: [reviewEmbed],
+        components: [buildReviewButtons()]
+      });
     }
     return;
   }
@@ -209,7 +374,8 @@ async function handlePartnerInteractions(interaction, client) {
           `• **Minimum Members:** ${minMembers}+\n` +
           `• **Account Age:** At least ${minAgeDays} days (Anti-Fake / Anti-Alt)\n` +
           `• **Valid Invite:** Must be active and not expired\n` +
-          `• **Proof Required:** Upload proof in your \`partnership-username\` ticket after running \`/partner\``
+          `• **Ping Requirement:** You ping **${PARTNER_SETTINGS.requiredPing}** | We ping **${PARTNER_SETTINGS.weWillPing}**\n` +
+          `• **Proof Required:** Upload a screenshot in your \`partnership-username\` ticket after running \`/partner\``
         );
       return interaction.reply({ embeds: [embed] });
     }
@@ -254,12 +420,12 @@ async function handlePartnerInteractions(interaction, client) {
     }
   }
 
-  if (
-    interaction.isButton() &&
-    (interaction.customId === 'partner_approve' || interaction.customId === 'partner_reject')
-  ) {
+  if (!interaction.isButton()) return;
+
+  // Staff Approve or Deny button
+  if (interaction.customId === 'partner_approve' || interaction.customId === 'partner_reject') {
     if (!isStaff(interaction.member)) {
-      return interaction.reply({ content: 'Only staff can approve or reject partnerships.', ephemeral: true });
+      return interaction.reply({ content: 'Only staff can approve or deny partnerships.', ephemeral: true });
     }
 
     const pending = db.get('pending_partners', interaction.channel.id);
@@ -272,6 +438,13 @@ async function handlePartnerInteractions(interaction, client) {
         ? interaction.guild.channels.cache.get(config.PARTNER_LOG_CHANNEL_ID)
         : null;
 
+    // Disable Approve/Deny buttons
+    const disabledReviewRow = new ActionRowBuilder().addComponents(
+      ButtonBuilder.from(interaction.message.components[0].components[0]).setDisabled(true),
+      ButtonBuilder.from(interaction.message.components[0].components[1]).setDisabled(true)
+    );
+    await interaction.update({ components: [disabledReviewRow] });
+
     if (interaction.customId === 'partner_approve') {
       db.set('partners', pending.inviteCode, {
         serverName: pending.guildName,
@@ -281,23 +454,36 @@ async function handlePartnerInteractions(interaction, client) {
         approvedBy: interaction.user.id,
         approvedAt: Date.now()
       });
-      db.delete('pending_partners', interaction.channel.id);
 
-      const showcaseChannel =
-        config.PARTNER_SHOWCASE_CHANNEL_ID && config.PARTNER_SHOWCASE_CHANNEL_ID !== 'YOUR_PARTNERS_CHANNEL_ID'
-          ? interaction.guild.channels.cache.get(config.PARTNER_SHOWCASE_CHANNEL_ID)
-          : null;
+      pending.stage = 'DECIDED';
+      pending.decision = 'APPROVED';
+      db.set('pending_partners', interaction.channel.id, pending);
 
-      if (showcaseChannel) {
-        const partnerEmbed = new EmbedBuilder()
-          .setTitle(`Partner: ${pending.guildName}`)
+      // Post partner ad to channel 1572210624811761785
+      const targetChannel =
+        interaction.guild.channels.cache.get(PARTNER_SETTINGS.targetChannelId) ||
+        (await interaction.guild.channels.fetch(PARTNER_SETTINGS.targetChannelId).catch(() => null));
+
+      if (targetChannel && targetChannel.isTextBased()) {
+        const pingContent =
+          PARTNER_SETTINGS.weWillPing && PARTNER_SETTINGS.weWillPing.toLowerCase() !== 'no ping'
+            ? PARTNER_SETTINGS.weWillPing
+            : undefined;
+
+        const partnerAdEmbed = new EmbedBuilder()
+          .setTitle(`🤝 Partner: ${pending.guildName}`)
           .setColor(0x57F287)
           .setDescription(pending.adText)
           .addFields(
-            { name: 'Invite', value: `https://discord.gg/${pending.inviteCode}`, inline: true },
-            { name: 'Representative', value: `<@${pending.userId}>`, inline: true }
-          );
-        await showcaseChannel.send({ embeds: [partnerEmbed] });
+            { name: 'Representative', value: `<@${pending.userId}>`, inline: true },
+            { name: 'Approved By', value: `${interaction.user}`, inline: true }
+          )
+          .setTimestamp();
+
+        await targetChannel.send({
+          content: pingContent,
+          embeds: [partnerAdEmbed]
+        });
       }
 
       if (logChannel) {
@@ -313,12 +499,32 @@ async function handlePartnerInteractions(interaction, client) {
         await logChannel.send({ embeds: [logEmbed] });
       }
 
-      await interaction.reply('Partnership **approved**! Closing this ticket in 5 seconds...');
-      setTimeout(() => interaction.channel.delete().catch(() => {}), 5000);
+      const approvedEmbed = new EmbedBuilder()
+        .setTitle('✅ Partnership Approved')
+        .setColor(0x57F287)
+        .setDescription(
+          `<@${pending.userId}>\n\n` +
+          `Partnership approved by ${interaction.user}.\n` +
+          `📢 Advertisement posted in <#${PARTNER_SETTINGS.targetChannelId}>.`
+        )
+        .addFields(
+          { name: '🏷️ Partner Server', value: pending.guildName, inline: true },
+          { name: '👥 Members', value: `${pending.memberCount}`, inline: true },
+          { name: '📣 We Will Ping', value: PARTNER_SETTINGS.weWillPing, inline: true },
+          { name: '📌 They Should Ping', value: PARTNER_SETTINGS.requiredPing, inline: true }
+        );
+
+      await interaction.channel.send({
+        embeds: [approvedEmbed],
+        components: [buildCloseTicketButton(false)]
+      });
+      return;
     }
 
     if (interaction.customId === 'partner_reject') {
-      db.delete('pending_partners', interaction.channel.id);
+      pending.stage = 'DECIDED';
+      pending.decision = 'DENIED';
+      db.set('pending_partners', interaction.channel.id, pending);
 
       if (logChannel) {
         const logEmbed = new EmbedBuilder()
@@ -332,9 +538,83 @@ async function handlePartnerInteractions(interaction, client) {
         await logChannel.send({ embeds: [logEmbed] });
       }
 
-      await interaction.reply('Partnership **rejected**. Closing this ticket in 5 seconds...');
-      setTimeout(() => interaction.channel.delete().catch(() => {}), 5000);
+      const deniedEmbed = new EmbedBuilder()
+        .setTitle('❌ Partnership Denied')
+        .setColor(0xED4245)
+        .setDescription(
+          `<@${pending.userId}>\n\n` +
+          `Partnership denied by ${interaction.user}.`
+        );
+
+      await interaction.channel.send({
+        embeds: [deniedEmbed],
+        components: [buildCloseTicketButton(false)]
+      });
+      return;
     }
+  }
+
+  // Staff clicks "Close Ticket" -> requests confirmation from the member
+  if (interaction.customId === 'partner_close_request') {
+    if (!isStaff(interaction.member)) {
+      return interaction.reply({ content: 'Only staff can request closing this ticket.', ephemeral: true });
+    }
+
+    const pending = db.get('pending_partners', interaction.channel.id);
+    if (!pending || pending.stage !== 'DECIDED') {
+      return interaction.reply({
+        content: 'Please **Approve** or **Deny** the partnership first before closing this ticket.',
+        ephemeral: true
+      });
+    }
+
+    const confirmEmbed = new EmbedBuilder()
+      .setTitle('🔒 Close Ticket Request')
+      .setColor(0xFEE75C)
+      .setDescription(
+        `Hey <@${pending.userId}>, ${interaction.user} has requested to close this partnership ticket.\n\n` +
+        'Click **Confirm Close** below when you are ready for the channel to be closed.'
+      );
+
+    await interaction.reply({
+      content: `<@${pending.userId}>`,
+      embeds: [confirmEmbed],
+      components: [buildMemberCloseConfirmButtons()]
+    });
+    return;
+  }
+
+  // Member confirms closing the ticket
+  if (interaction.customId === 'partner_member_confirm_close') {
+    const pending = db.get('pending_partners', interaction.channel.id);
+    if (pending && interaction.user.id !== pending.userId && !isStaff(interaction.member)) {
+      return interaction.reply({
+        content: 'Only the ticket creator can confirm closing this ticket.',
+        ephemeral: true
+      });
+    }
+
+    db.delete('pending_partners', interaction.channel.id);
+    await interaction.reply('🔒 Ticket confirmed closed. Deleting channel in 5 seconds...');
+    setTimeout(() => interaction.channel.delete().catch(() => {}), 5000);
+    return;
+  }
+
+  // Member chooses to keep ticket open
+  if (interaction.customId === 'partner_member_keep_open') {
+    const pending = db.get('pending_partners', interaction.channel.id);
+    if (pending && interaction.user.id !== pending.userId && !isStaff(interaction.member)) {
+      return interaction.reply({
+        content: 'Only the ticket creator can respond to this request.',
+        ephemeral: true
+      });
+    }
+
+    await interaction.update({
+      content: '✅ Ticket will remain open.',
+      embeds: [],
+      components: []
+    });
   }
 }
 
